@@ -50,7 +50,8 @@ pub fn find(input: &str) -> LockResult {
         r.error = Some("Enter a file or folder path".into());
         return r;
     }
-    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+    // Follow links to what they point at. A broken link can still be asked about itself.
+    let Ok(meta) = std::fs::metadata(&path).or_else(|_| std::fs::symlink_metadata(&path)) else {
         r.error = Some(format!("Can't find {path}"));
         return r;
     };
@@ -87,18 +88,8 @@ pub fn find(input: &str) -> LockResult {
 
 /// Processes with this exact file open or mapped.
 fn direct(path: &str) -> Result<Vec<u32>, String> {
-    let h = Handle::new(unsafe {
-        CreateFileW(
-            w(path).as_ptr(),
-            FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            null(),
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-            null_mut(),
-        )
-    })
-    .ok_or_else(last_err)?;
+    let open = |flags| Handle::new(unsafe { CreateFileW(w(path).as_ptr(), FILE_READ_ATTRIBUTES, 7, null(), OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | flags, null_mut()) });
+    let h = open(0).or_else(|| open(FILE_FLAG_OPEN_REPARSE_POINT)).ok_or_else(last_err)?;
     let mut buf = vec![0usize; 4096];
     for _ in 0..4 {
         let mut io = [0usize; 2];
@@ -120,8 +111,8 @@ struct Work {
     /// (pid, handles) for every process with file handles.
     procs: Vec<(u32, Vec<usize>)>,
     next: AtomicUsize,
-    folder: String,
-    prefix: String,
+    /// The folder in lower case, as typed and where it really is.
+    folders: Vec<String>,
     map: DeviceMap,
     hits: Mutex<Vec<(u32, String)>>,
     skipped: AtomicUsize,
@@ -155,17 +146,18 @@ fn scan(folder: &str) -> (Vec<(u32, String)>, usize) {
         }
     }
     drop(buf);
+    let map = DeviceMap::load();
+    // Open files go by their real names, which a junction, a short name like RUNNER~1 or a
+    // substituted drive hides.
+    let mut folders = vec![folder.to_string()];
+    folders.extend(probe.as_ref().and_then(|p| real_path(p.0)).map(|p| map.to_dos(&p)));
+    for f in &mut folders {
+        *f = f.trim_end_matches('\\').to_lowercase();
+    }
+    folders.dedup();
+    folders.retain(|f| !f.is_empty());
     drop(probe);
-    let lower = folder.trim_end_matches('\\').to_lowercase();
-    let work = Arc::new(Work {
-        procs: by_pid.into_iter().collect(),
-        next: AtomicUsize::new(0),
-        prefix: format!("{lower}\\"),
-        folder: lower,
-        map: DeviceMap::load(),
-        hits: Mutex::new(vec![]),
-        skipped: AtomicUsize::new(0),
-    });
+    let work = Arc::new(Work { procs: by_pid.into_iter().collect(), next: AtomicUsize::new(0), folders, map, hits: Mutex::new(vec![]), skipped: AtomicUsize::new(0) });
 
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get() / 2).clamp(1, 6);
     let mut slots: Vec<Arc<Slot>> = (0..threads).map(|_| spawn(&work, None)).collect();
@@ -229,7 +221,22 @@ fn spawn(work: &Arc<Work>, resume: Option<(usize, usize)>) -> Arc<Slot> {
 
 fn inside(work: &Work, path: &str) -> bool {
     let l = path.to_lowercase();
-    l.starts_with(&work.prefix) || l == work.folder
+    work.folders.iter().any(|f| l.strip_prefix(f.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('\\')))
+}
+
+/// Where an open file or folder really is, in the kernel's form: `\Device\HarddiskVolume3\...`.
+fn real_path(h: HANDLE) -> Option<String> {
+    let mut b = vec![0u16; 1024];
+    loop {
+        let n = unsafe { GetFinalPathNameByHandleW(h, b.as_mut_ptr(), b.len() as u32, FILE_NAME_NORMALIZED | VOLUME_NAME_NT) } as usize;
+        if n == 0 {
+            return None;
+        }
+        if n < b.len() {
+            return Some(String::from_utf16_lossy(&b[..n]));
+        }
+        b.resize(n + 1, 0);
+    }
 }
 
 fn examine(work: &Work, slot: &Slot, index: usize, from: usize) {
@@ -339,12 +346,31 @@ mod tests {
 
         let by_file = find(&file.to_string_lossy());
         let by_folder = find(&dir.to_string_lossy());
+        // A link to the file. Windows only lets admins make these.
+        let flink = dir.with_extension("txt");
+        let by_flink = std::os::windows::fs::symlink_file(&file, &flink).ok().map(|_| find(&flink.to_string_lossy()));
+        // The same folder by other names: through a junction, and its short 8.3 form.
+        let link = dir.with_extension("link");
+        let made = Command::new("cmd").args(["/c", "mklink", "/J"]).args([&link, &dir]).stdout(Stdio::null()).status().unwrap();
+        assert!(made.success());
+        let by_link = find(&link.to_string_lossy());
+        let mut b = [0u16; 520];
+        let n = unsafe { GetShortPathNameW(w(&dir.to_string_lossy()).as_ptr(), b.as_mut_ptr(), 520) } as usize;
+        let by_short = find(&String::from_utf16_lossy(&b[..n]));
         drop(c.stdin.take());
         c.wait().unwrap();
+        // Removes the junction only, not what it points at.
+        std::fs::remove_dir(&link).unwrap();
+        let _ = std::fs::remove_file(&flink);
         std::fs::remove_dir_all(&dir).unwrap();
 
         assert!(by_file.hits.iter().any(|h| h.pid == c.id()), "{by_file:?}");
-        let hit = by_folder.hits.iter().find(|h| h.pid == c.id()).expect("folder search missed it");
-        assert!(hit.files.iter().any(|f| f.ends_with("held open.txt")), "{hit:?}");
+        if let Some(f) = by_flink {
+            assert!(f.hits.iter().any(|h| h.pid == c.id()), "file link: {f:?}");
+        }
+        for (how, found) in [("folder", by_folder), ("junction", by_link), ("short name", by_short)] {
+            let hit = found.hits.iter().find(|h| h.pid == c.id()).unwrap_or_else(|| panic!("{how} search missed it"));
+            assert!(hit.files.iter().any(|f| f.ends_with("held open.txt")), "{how}: {hit:?}");
+        }
     }
 }
