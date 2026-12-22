@@ -1,0 +1,26 @@
+# Pushing a tag such as v1.0.0 builds the exe and drafts a release with it.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update
+      - name: Check the tag matches the version
+        shell: bash
+        run: test "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" = "$GITHUB_REF_NAME"
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Draft the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp target/release/bouncer.exe Bouncer.exe
+          sha256sum Bouncer.exe > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --draft --title "$GITHUB_REF_NAME" --notes-file CHANGELOG.md Bouncer.exe SHA256SUMS.txt
